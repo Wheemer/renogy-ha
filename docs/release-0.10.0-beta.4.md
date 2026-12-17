@@ -1,0 +1,1 @@
+Preserves deployed fault diagnostics, BLE connection guards, cached-session checks and cached telemetry while retaining the current transient-zero stabilization. Validation: Ruff formatting, Ruff lint, ty type checks and all 207 regression tests.

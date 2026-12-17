@@ -46,6 +46,9 @@ def _install_module_stubs() -> None:
     retry_connector_module.clear_cache = AsyncMock(return_value=False)
     retry_connector_module.establish_connection = AsyncMock(return_value=BleakClient())
     sys.modules["bleak_retry_connector"] = retry_connector_module
+    usage_module = cast(Any, types.ModuleType("habluetooth.usage"))
+    usage_module.HaBleakClientWithServiceCache = BleakClient
+    sys.modules["habluetooth.usage"] = usage_module
 
     core_module = cast(Any, types.ModuleType("homeassistant.core"))
 
@@ -120,7 +123,14 @@ def _install_module_stubs() -> None:
     class RenogyBleClient:
         """Stub RenogyBleClient for testing."""
 
-        def __init__(self, scanner, transport_mode="per_operation", device_id=0xFF):
+        def __init__(
+            self,
+            scanner,
+            transport_mode="per_operation",
+            device_id=0xFF,
+            max_attempts=3,
+            bleak_client_class=None,
+        ):
             self.scanner = scanner
             self.transport_mode = transport_mode
             self.device_id = device_id
@@ -248,8 +258,8 @@ class _GraceDevice:
             self.available = False
 
 
-def test_refresh_without_service_info_exhausts_device_grace() -> None:
-    """Repeated refresh failures must eventually mark cached entities unavailable."""
+def test_refresh_waits_for_advertisement_without_consuming_device_grace() -> None:
+    """Waiting for discovery must not be counted as a failed active connection."""
     ble_module = _load_ble_module()
     coordinator = ble_module.RenogyActiveBluetoothCoordinator(
         hass=MagicMock(),
@@ -274,9 +284,9 @@ def test_refresh_without_service_info_exhausts_device_grace() -> None:
 
     asyncio.run(coordinator.async_request_refresh())
 
-    assert device.is_available is False
-    assert coordinator.last_update_success is False
-    assert listener.call_count == 3
+    assert device.is_available is True
+    assert device.failure_count == 0
+    assert listener.call_count == 0
 
 
 def test_unavailable_event_updates_device_grace() -> None:
@@ -318,7 +328,10 @@ def test_refresh_exception_notifies_after_updating_device_grace() -> None:
     )
     device = _GraceDevice(max_failures=1)
     coordinator.device = device
-    coordinator._service_info_for_operation = MagicMock(return_value=MagicMock())
+    coordinator._service_info_for_operation = MagicMock(
+        return_value=MagicMock(time=100.0)
+    )
+    coordinator._recovery_ready_at = 1.0
     coordinator._async_poll_device = AsyncMock(side_effect=RuntimeError("poll failed"))
     listener = MagicMock()
     coordinator.async_add_listener(listener)
@@ -342,7 +355,10 @@ def test_listener_exception_does_not_update_device_grace() -> None:
     )
     device = _GraceDevice(max_failures=1)
     coordinator.device = device
-    coordinator._service_info_for_operation = MagicMock(return_value=MagicMock())
+    coordinator._service_info_for_operation = MagicMock(
+        return_value=MagicMock(time=100.0)
+    )
+    coordinator._recovery_ready_at = 1.0
     coordinator._async_poll_device = AsyncMock(return_value={"battery_voltage": 12.6})
     coordinator.async_add_listener(MagicMock(side_effect=RuntimeError("listener")))
 
@@ -509,7 +525,8 @@ def test_controller_static_commands_are_throttled_to_120_seconds():
         commands, static_due = coordinator._controller_commands_for_poll()
 
     assert static_due is False
-    assert list(commands) == ["pv"]
+    assert set(commands) == {"pv", "controller_faults"}
+    assert commands["controller_faults"] == ble_module.CONTROLLER_FAULT_COMMAND
     assert coordinator.scan_interval == 15
 
     with patch.object(ble_module.time, "monotonic", return_value=220.0):
@@ -521,6 +538,7 @@ def test_controller_static_commands_are_throttled_to_120_seconds():
         "device_info",
         "device_id",
         "battery",
+        "controller_faults",
         "controller_identity",
     ]
     assert commands["controller_identity"] == (3, 0x0014, 6)
@@ -909,6 +927,9 @@ def test_persistent_refresh_uses_cached_device_when_service_info_expires():
         rssi=-60,
     )
     coordinator._update_device_from_service_info(service_info)
+    coordinator._ble_client._persistent_sessions = {
+        coordinator.address: MagicMock(client=MagicMock(is_connected=True))
+    }
     coordinator._async_poll_device = AsyncMock(return_value={})
     ble_module.bluetooth.async_last_service_info.return_value = None
 
@@ -918,8 +939,8 @@ def test_persistent_refresh_uses_cached_device_when_service_info_expires():
     logger.error.assert_not_called()
 
 
-def test_refresh_without_service_info_still_fails_without_cached_device():
-    """Ensure missing service info still fails without persistent cached context."""
+def test_refresh_without_service_info_waits_without_cached_device():
+    """Wait for a connectable path instead of attempting a stale BLE connection."""
     ble_module = _load_ble_module()
     logger = MagicMock()
     coordinator = ble_module.RenogyActiveBluetoothCoordinator(
@@ -933,12 +954,12 @@ def test_refresh_without_service_info_still_fails_without_cached_device():
 
     asyncio.run(coordinator.async_request_refresh())
 
-    assert coordinator.last_update_success is False
-    logger.error.assert_called_once()
+    assert coordinator.last_update_success is True
+    logger.error.assert_not_called()
 
 
-def test_missing_service_info_respects_configured_availability_grace():
-    """Advertisement loss should count toward the same configured threshold."""
+def test_waiting_for_advertisement_preserves_configured_availability_grace():
+    """Only actual communication failures consume the configured failure grace."""
     ble_module = _load_ble_module()
     coordinator = ble_module.RenogyActiveBluetoothCoordinator(
         hass=MagicMock(),
@@ -959,12 +980,13 @@ def test_missing_service_info_respects_configured_availability_grace():
     coordinator.async_add_listener(listener)
 
     asyncio.run(coordinator.async_request_refresh())
-    assert coordinator.last_update_success is False
+    assert coordinator.last_update_success is True
     assert coordinator.device.is_available is True
 
     asyncio.run(coordinator.async_request_refresh())
-    assert coordinator.last_update_success is False
-    assert listener.call_count == 2
+    assert coordinator.last_update_success is True
+    assert coordinator.device.failure_count == 0
+    assert listener.call_count == 0
 
 
 def test_bluetooth_unavailable_event_respects_configured_grace():
@@ -1039,6 +1061,9 @@ def test_persistent_load_write_uses_cached_device_when_service_info_expires():
         rssi=-60,
     )
     coordinator._update_device_from_service_info(service_info)
+    coordinator._ble_client._persistent_sessions = {
+        coordinator.address: MagicMock(client=MagicMock(is_connected=True))
+    }
     coordinator._ble_client.write_single_register = AsyncMock(
         return_value=MagicMock(success=True, error=None)
     )

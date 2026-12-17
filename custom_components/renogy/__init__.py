@@ -275,7 +275,9 @@ async def update_device_registry(
         )
 
         # Find the device in the registry using the domain and device address
-        device_entry = device_registry.async_get_device({(DOMAIN, device.address)})
+        device_entry = device_registry.async_get_device_by_identifier(
+            (DOMAIN, device.address), entry.entry_id
+        )
 
         if device_entry:
             # Update the device name
